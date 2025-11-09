@@ -1,0 +1,44 @@
+[
+  {
+    "id": "personal",
+    "name": "Personal",
+    "priceMonthly": 0,
+    "billingCycle": "Forever free",
+    "features": [
+      "Quicktrack shortcut",
+      "Automatic context suggestions (5 per week)",
+      "Daily focus goals",
+      "Calendar overlay"
+    ],
+    "cta": "Start free"
+  },
+  {
+    "id": "personalPro",
+    "name": "Personal Pro",
+    "priceMonthly": 9,
+    "billingCycle": "Per month • billed annually",
+    "features": [
+      "Unlimited automatic context",
+      "CSV & Notion exports",
+      "Priority integrations",
+      "Budget previews (coming soon)"
+    ],
+    "cta": "Upgrade to Pro",
+    "highlighted": true
+  },
+  {
+    "id": "enterprise",
+    "name": "Enterprise",
+    "priceMonthly": null,
+    "billingCycle": "Custom pricing",
+    "features": [
+      "Tailored onboarding",
+      "Team analytics dashboards",
+      "Dedicated success manager",
+      "Security review support"
+    ],
+    "cta": "Talk with us"
+  }
+]
+
+

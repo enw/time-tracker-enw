@@ -1,0 +1,50 @@
+[
+  {
+    "id": "te_01",
+    "source": "manual",
+    "label": "Client kickoff call",
+    "start": "2025-04-21T09:00:00Z",
+    "end": "2025-04-21T10:00:00Z",
+    "project": "Client Alpha",
+    "notes": "Discussed roadmap",
+    "color": "#3B68FF"
+  },
+  {
+    "id": "te_02",
+    "source": "calendar",
+    "label": "Weekly planning",
+    "start": "2025-04-21T10:30:00Z",
+    "end": "2025-04-21T11:00:00Z",
+    "project": "Personal Ops",
+    "color": "#12B76A"
+  },
+  {
+    "id": "te_03",
+    "source": "auto",
+    "label": "Design iteration – Landing page",
+    "start": "2025-04-21T11:15:00Z",
+    "end": "2025-04-21T12:30:00Z",
+    "project": "Client Alpha",
+    "color": "#3B68FF"
+  },
+  {
+    "id": "te_04",
+    "source": "manual",
+    "label": "Invoice catch-up",
+    "start": "2025-04-21T13:30:00Z",
+    "end": "2025-04-21T14:00:00Z",
+    "project": "Admin",
+    "color": "#667085"
+  },
+  {
+    "id": "te_05",
+    "source": "calendar",
+    "label": "Client Alpha sync",
+    "start": "2025-04-21T15:00:00Z",
+    "end": "2025-04-21T15:45:00Z",
+    "project": "Client Alpha",
+    "color": "#3B68FF"
+  }
+]
+
+

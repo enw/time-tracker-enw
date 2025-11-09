@@ -1,0 +1,584 @@
+import { Hono } from 'hono';
+import { createMiddleware } from 'hono/factory';
+import { jwt } from 'hono/jwt';
+import { DurableObject } from 'cloudflare:workers';
+
+interface Env {
+  DB: D1Database;
+  SESSIONS: KVNamespace;
+  JWT_SECRET: string;
+  TIMER_HUB: DurableObjectNamespace<TimerHub>;
+}
+
+type App = Hono<{ Bindings: Env; Variables: { userId: string } }>;
+
+const app: App = new Hono();
+
+const auth = createMiddleware<App>(async (c, next) => {
+  const token =
+    c.req.header('Authorization')?.replace('Bearer ', '') ??
+    (await c.req.cookie('session'));
+
+  if (!token) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  try {
+    const payload = await jwt.verify(token, c.env.JWT_SECRET);
+    if (!payload || typeof payload !== 'object' || !('sub' in payload)) {
+      return c.json({ error: 'Invalid token' }, 401);
+    }
+
+    const userId = String((payload as { sub: string }).sub);
+    c.set('userId', userId);
+    await next();
+  } catch (error) {
+    console.error('JWT verification failed', error);
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+});
+
+app.get('/health', (c) =>
+  c.json({
+    status: 'ok',
+    region: c.env?.CF_REGION ?? 'unknown',
+  }),
+);
+
+app.post('/auth/login', async (c) => {
+  const { email, password } = (await c.req.json()) as {
+    email?: string;
+    password?: string;
+  };
+
+  if (!email || !password) {
+    return c.json({ error: 'Missing credentials' }, 400);
+  }
+
+  const user = await c.env.DB.prepare(
+    `SELECT id, password_hash FROM users WHERE email = ?`,
+  )
+    .bind(email.toLowerCase())
+    .first<{ id: string; password_hash: string }>();
+
+  if (!user) {
+    return c.json({ error: 'Invalid credentials' }, 401);
+  }
+
+  // NOTE: Replace with secure password verification (Argon2id) when implementing.
+  if (user.password_hash !== password) {
+    return c.json({ error: 'Invalid credentials' }, 401);
+  }
+
+  const sessionToken = await jwt.sign(
+    { sub: user.id, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 },
+    c.env.JWT_SECRET,
+  );
+
+  await c.env.SESSIONS.put(sessionToken, user.id, { expirationTtl: 60 * 60 * 24 });
+
+  return c.json({ token: sessionToken });
+});
+
+app.use('/api/*', auth);
+
+app.get('/api/me', async (c) => {
+  const userId = c.get('userId');
+  const profile = await c.env.DB.prepare(
+    `SELECT id, email, name FROM users WHERE id = ?`,
+  )
+    .bind(userId)
+    .first();
+
+  if (!profile) {
+    return c.json({ error: 'User not found' }, 404);
+  }
+
+  return c.json({ user: profile });
+});
+
+app.post('/api/timer/start', async (c) => {
+  const userId = c.get('userId');
+  const body = (await c.req.json().catch(() => ({}))) as {
+    projectId?: string;
+    label?: string;
+    startedAt?: number;
+  };
+
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const hubId = c.env.TIMER_HUB.idFromName(userId);
+  const stub = c.env.TIMER_HUB.get(hubId);
+  const response = await stub.fetch(new URL('/start', c.req.url).toString(), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ...body,
+      userId,
+      workspaceId,
+    }),
+  });
+  return response;
+});
+
+app.post('/api/timer/stop', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const hubId = c.env.TIMER_HUB.idFromName(userId);
+  const stub = c.env.TIMER_HUB.get(hubId);
+  const response = await stub.fetch(new URL('/stop', c.req.url).toString(), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId, workspaceId }),
+  });
+  return response;
+});
+
+app.get('/api/projects', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const projects = await c.env.DB.prepare(
+    `SELECT id, name, color, archived_at FROM projects WHERE workspace_id = ? AND (archived_at IS NULL OR archived_at = 0) ORDER BY name`,
+  )
+    .bind(workspaceId)
+    .all();
+
+  return c.json({
+    projects: projects.results ?? [],
+  });
+});
+
+app.post('/api/projects', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    name?: string;
+    color?: string;
+  };
+
+  if (!body.name) {
+    return c.json({ error: 'Project name required' }, 400);
+  }
+
+  const id = crypto.randomUUID();
+  await c.env.DB.prepare(
+    `INSERT INTO projects (id, workspace_id, name, color, created_at, archived_at) VALUES (?, ?, ?, ?, strftime('%s','now'), NULL)`,
+  )
+    .bind(id, workspaceId, body.name, body.color ?? '#3B68FF')
+    .run();
+
+  return c.json({ project: { id, name: body.name, color: body.color ?? '#3B68FF' } }, 201);
+});
+
+app.put('/api/projects/:id', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const projectId = c.req.param('id');
+  const body = (await c.req.json().catch(() => ({}))) as {
+    name?: string;
+    color?: string;
+    archived?: boolean;
+  };
+
+  const updates: string[] = [];
+  const values: unknown[] = [];
+
+  if (body.name) {
+    updates.push('name = ?');
+    values.push(body.name);
+  }
+  if (body.color) {
+    updates.push('color = ?');
+    values.push(body.color);
+  }
+  if (typeof body.archived === 'boolean') {
+    updates.push('archived_at = ?');
+    values.push(
+      body.archived ? Math.floor(Date.now() / 1000) : null,
+    );
+  }
+
+  if (!updates.length) {
+    return c.json({ error: 'No updates provided' }, 400);
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE projects SET ${updates.join(', ')} WHERE id = ? AND workspace_id = ?`,
+  )
+    .bind(...values, projectId, workspaceId)
+    .run();
+
+  return c.json({ status: 'updated' });
+});
+
+app.get('/api/time-entries', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const { from, to } = c.req.query();
+
+  const predicates = ['workspace_id = ?'];
+  const params: unknown[] = [workspaceId];
+  if (from) {
+    predicates.push('start_ts >= ?');
+    params.push(Date.parse(from) / 1000);
+  }
+  if (to) {
+    predicates.push('start_ts <= ?');
+    params.push(Date.parse(to) / 1000);
+  }
+
+  const entries = await c.env.DB.prepare(
+    `
+      SELECT te.id,
+             te.label,
+             te.notes,
+             te.start_ts,
+             te.end_ts,
+             te.project_id,
+             p.name AS project_name,
+             p.color AS project_color,
+             es.type AS source_type
+      FROM time_entries te
+      LEFT JOIN projects p ON te.project_id = p.id
+      LEFT JOIN entry_sources es ON te.source_id = es.id
+      WHERE ${predicates.join(' AND ')}
+      ORDER BY te.start_ts DESC
+    `,
+  )
+    .bind(...params)
+    .all();
+
+  const formatted =
+    entries.results?.map((row) => ({
+      id: row.id,
+      label: row.label,
+      notes: row.notes,
+      start: toISO(row.start_ts),
+      end: row.end_ts ? toISO(row.end_ts) : null,
+      project: row.project_id
+        ? {
+            id: row.project_id,
+            name: row.project_name,
+            color: row.project_color,
+          }
+        : null,
+      source: row.source_type,
+    })) ?? [];
+
+  return c.json({ entries: formatted });
+});
+
+app.post('/api/time-entries', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    label?: string;
+    notes?: string;
+    start?: string;
+    end?: string | null;
+    projectId?: string | null;
+  };
+
+  if (!body.label || !body.start) {
+    return c.json({ error: 'Label and start time required' }, 400);
+  }
+
+  const id = crypto.randomUUID();
+  const sourceId = crypto.randomUUID();
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO entry_sources (id, type, workspace_id, metadata, created_at) VALUES (?, ?, ?, ?, strftime('%s','now'))`,
+    ).bind(sourceId, 'manual', workspaceId, JSON.stringify({ createdVia: 'api' })),
+    c.env.DB.prepare(
+      `INSERT INTO time_entries (id, user_id, workspace_id, project_id, source_id, label, notes, start_ts, end_ts, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s','now'), strftime('%s','now'))`,
+    ).bind(
+      id,
+      userId,
+      workspaceId,
+      body.projectId ?? null,
+      sourceId,
+      body.label,
+      body.notes ?? null,
+      Date.parse(body.start) / 1000,
+      body.end ? Date.parse(body.end) / 1000 : null,
+    ),
+  ]);
+
+  return c.json({ id }, 201);
+});
+
+app.patch('/api/time-entries/:id', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const entryId = c.req.param('id');
+  const body = (await c.req.json().catch(() => ({}))) as {
+    label?: string;
+    notes?: string | null;
+    start?: string;
+    end?: string | null;
+    projectId?: string | null;
+  };
+
+  const updates: string[] = [];
+  const values: unknown[] = [];
+
+  if (body.label) {
+    updates.push('label = ?');
+    values.push(body.label);
+  }
+  if (body.notes !== undefined) {
+    updates.push('notes = ?');
+    values.push(body.notes);
+  }
+  if (body.projectId !== undefined) {
+    updates.push('project_id = ?');
+    values.push(body.projectId);
+  }
+  if (body.start) {
+    updates.push('start_ts = ?');
+    values.push(Date.parse(body.start) / 1000);
+  }
+  if (body.end !== undefined) {
+    updates.push('end_ts = ?');
+    values.push(body.end ? Date.parse(body.end) / 1000 : null);
+  }
+
+  if (!updates.length) {
+    return c.json({ error: 'No updates provided' }, 400);
+  }
+
+  updates.push('updated_at = strftime(\'%s\',\'now\')');
+
+  await c.env.DB.prepare(
+    `UPDATE time_entries SET ${updates.join(', ')} WHERE id = ? AND workspace_id = ?`,
+  )
+    .bind(...values, entryId, workspaceId)
+    .run();
+
+  return c.json({ status: 'updated' });
+});
+
+app.delete('/api/time-entries/:id', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const entryId = c.req.param('id');
+
+  await c.env.DB.prepare(
+    `DELETE FROM time_entries WHERE id = ? AND workspace_id = ?`,
+  )
+    .bind(entryId, workspaceId)
+    .run();
+
+  return c.json({ status: 'deleted' });
+});
+
+app.get('/api/analytics/summary', async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const { range = '7d' } = c.req.query();
+
+  const now = Math.floor(Date.now() / 1000);
+  const windowStart = range === '30d' ? now - 60 * 60 * 24 * 30 : now - 60 * 60 * 24 * 7;
+
+  const totals = await c.env.DB.prepare(
+    `
+      SELECT
+        SUM(COALESCE(end_ts, ? ) - start_ts) AS duration_seconds
+      FROM time_entries
+      WHERE workspace_id = ? AND start_ts >= ?
+    `,
+  )
+    .bind(now, workspaceId, windowStart)
+    .first<{ duration_seconds: number | null }>();
+
+  const byProject = await c.env.DB.prepare(
+    `
+      SELECT p.id, p.name, p.color,
+             SUM(COALESCE(te.end_ts, ?) - te.start_ts) AS seconds
+      FROM time_entries te
+      LEFT JOIN projects p ON te.project_id = p.id
+      WHERE te.workspace_id = ? AND te.start_ts >= ?
+      GROUP BY p.id, p.name, p.color
+      ORDER BY seconds DESC
+    `,
+  )
+    .bind(now, workspaceId, windowStart)
+    .all();
+
+  return c.json({
+    range,
+    totalSeconds: totals?.duration_seconds ?? 0,
+    breakdown:
+      byProject.results?.map((row) => ({
+        projectId: row.id,
+        name: row.name ?? 'Uncategorized',
+        color: row.color ?? '#667085',
+        seconds: row.seconds ?? 0,
+      })) ?? [],
+  });
+});
+
+export class TimerHub extends DurableObject {
+  private readonly storage: DurableObjectStorage;
+  private readonly ctx: DurableObjectState;
+  private readonly env: Env;
+
+  constructor(state: DurableObjectState, env: Env) {
+    super(state, env);
+    this.storage = state.storage;
+    this.ctx = state;
+    this.env = env;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    switch (url.pathname) {
+      case '/start':
+        return this.handleStart(request);
+      case '/stop':
+        return this.handleStop();
+      default:
+        return new Response('Not Found', { status: 404 });
+    }
+  }
+
+  private async handleStart(request: Request): Promise<Response> {
+    const body = (await request.json().catch(() => ({}))) as {
+      userId?: string;
+      workspaceId?: string;
+      projectId?: string;
+      label?: string;
+      startedAt?: number;
+    };
+
+    const startedAt = body.startedAt ?? Date.now();
+
+    await this.storage.put('active_timer', {
+      userId: body.userId ?? null,
+      workspaceId: body.workspaceId ?? null,
+      projectId: body.projectId ?? null,
+      label: body.label ?? null,
+      startedAt,
+    });
+
+    return Response.json({
+      status: 'running',
+      startedAt,
+    });
+  }
+
+  private async handleStop(): Promise<Response> {
+    const timer = await this.storage.get<{
+      userId: string | null;
+      workspaceId: string | null;
+      projectId: string | null;
+      label: string | null;
+      startedAt: number;
+    }>('active_timer');
+
+    if (!timer) {
+      return Response.json({ error: 'No active timer' }, { status: 400 });
+    }
+
+    await this.storage.delete('active_timer');
+
+    if (!timer.userId || !timer.workspaceId) {
+      return Response.json(
+        {
+          status: 'stopped',
+          startedAt: timer.startedAt,
+          endedAt: Date.now(),
+          label: timer.label,
+          projectId: timer.projectId,
+          warning: 'Timer stopped but workspace context missing; entry not persisted.',
+        },
+        { status: 202 },
+      );
+    }
+
+    try {
+      const sourceId = crypto.randomUUID();
+      await this.env.DB.batch([
+        this.env.DB.prepare(
+          `INSERT INTO entry_sources (id, type, workspace_id, metadata, created_at) VALUES (?, ?, ?, ?, strftime('%s','now'))`,
+        ).bind(
+          sourceId,
+          'manual',
+          timer.workspaceId,
+          JSON.stringify({ createdVia: 'timer-stop' }),
+        ),
+        this.env.DB.prepare(
+          `INSERT INTO time_entries (id, user_id, workspace_id, project_id, source_id, label, notes, start_ts, end_ts, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s','now'), strftime('%s','now'))`,
+        ).bind(
+          crypto.randomUUID(),
+          timer.userId,
+          timer.workspaceId,
+          timer.projectId,
+          sourceId,
+          timer.label ?? 'Quicktrack session',
+          null,
+          Math.floor(timer.startedAt / 1000),
+          Math.floor(Date.now() / 1000),
+        ),
+      ]);
+    } catch (error) {
+      console.error('Failed to persist timer entry', error);
+      return Response.json(
+        { error: 'Timer stopped but entry not saved' },
+        { status: 500 },
+      );
+    }
+
+    return Response.json({
+      status: 'stopped',
+      startedAt: timer.startedAt,
+      endedAt: Date.now(),
+      label: timer.label,
+      projectId: timer.projectId,
+    });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    console.log('TimerHub received message', message);
+    ws.send(JSON.stringify({ ok: true }));
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    ws.close(1000, 'TimerHub closing');
+  }
+}
+
+export default {
+  fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
+    app.fetch(request, env, ctx),
+};
+
+async function ensureWorkspace(db: D1Database, userId: string): Promise<string> {
+  const workspace = await db
+    .prepare(`SELECT id FROM workspaces WHERE owner_id = ? ORDER BY created_at LIMIT 1`)
+    .bind(userId)
+    .first<{ id: string }>();
+
+  if (workspace?.id) {
+    return workspace.id;
+  }
+
+  const id = crypto.randomUUID();
+  await db
+    .prepare(
+      `INSERT INTO workspaces (id, owner_id, name, tz, created_at)
+       VALUES (?, ?, 'My Workspace', 'UTC', strftime('%s','now'))`,
+    )
+    .bind(id, userId)
+    .run();
+  return id;
+}
+
+function toISO(timestampSeconds: number | null | undefined): string | null {
+  if (!timestampSeconds) return null;
+  return new Date(timestampSeconds * 1000).toISOString();
+}
+

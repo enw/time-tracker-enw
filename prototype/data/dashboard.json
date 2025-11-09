@@ -1,0 +1,19 @@
+{
+  "dateRange": "Apr 14 – Apr 20",
+  "trackedHours": 32.5,
+  "goalHours": 36,
+  "autoContextCaptured": 6.5,
+  "streakDays": 9,
+  "activeTimer": {
+    "project": "Client Alpha – Landing Page",
+    "start": "2025-04-21T14:05:00Z"
+  },
+  "focusBreakdown": [
+    { "label": "Client work", "hours": 18.2 },
+    { "label": "Product", "hours": 8.5 },
+    { "label": "Admin", "hours": 3.1 },
+    { "label": "Learning", "hours": 2.7 }
+  ]
+}
+
+

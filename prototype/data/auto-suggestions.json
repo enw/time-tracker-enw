@@ -1,0 +1,47 @@
+[
+  {
+    "id": "sg_101",
+    "label": "Design iteration – Landing page",
+    "confidence": 0.82,
+    "durationMinutes": 75,
+    "source": "app",
+    "app": "Figma",
+    "start": "2025-04-21T11:15:00Z",
+    "projectSuggestion": "Client Alpha",
+    "status": "applied"
+  },
+  {
+    "id": "sg_102",
+    "label": "QA review – Early prototype",
+    "confidence": 0.68,
+    "durationMinutes": 45,
+    "source": "app",
+    "app": "Chrome",
+    "start": "2025-04-21T12:40:00Z",
+    "projectSuggestion": "Product",
+    "status": "pending"
+  },
+  {
+    "id": "sg_103",
+    "label": "Inbox zero sprint",
+    "confidence": 0.55,
+    "durationMinutes": 20,
+    "source": "app",
+    "app": "Spark Mail",
+    "start": "2025-04-21T16:20:00Z",
+    "projectSuggestion": "Admin",
+    "status": "pending"
+  },
+  {
+    "id": "sg_104",
+    "label": "Client Alpha sync",
+    "confidence": 0.9,
+    "durationMinutes": 45,
+    "source": "calendar",
+    "start": "2025-04-21T15:00:00Z",
+    "projectSuggestion": "Client Alpha",
+    "status": "applied"
+  }
+]
+
+

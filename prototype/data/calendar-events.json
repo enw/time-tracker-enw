@@ -1,0 +1,26 @@
+[
+  {
+    "id": "cal_201",
+    "title": "Client Alpha sync",
+    "start": "2025-04-21T15:00:00Z",
+    "end": "2025-04-21T15:45:00Z",
+    "calendar": "Google – Personal",
+    "matchedTimeEntryId": "te_05"
+  },
+  {
+    "id": "cal_202",
+    "title": "Workshop prep",
+    "start": "2025-04-22T09:30:00Z",
+    "end": "2025-04-22T10:30:00Z",
+    "calendar": "Google – Personal"
+  },
+  {
+    "id": "cal_203",
+    "title": "Coffee with mentor",
+    "start": "2025-04-22T14:00:00Z",
+    "end": "2025-04-22T14:45:00Z",
+    "calendar": "Google – Personal"
+  }
+]
+
+
