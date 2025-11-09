@@ -8,6 +8,7 @@ interface Env {
   SESSIONS: KVNamespace;
   JWT_SECRET: string;
   TIMER_HUB: DurableObjectNamespace<TimerHub>;
+  CALENDAR_SYNC: Queue<CalendarSyncMessage>;
 }
 
 type App = Hono<{ Bindings: Env; Variables: { userId: string } }>;
@@ -80,7 +81,103 @@ app.post('/auth/login', async (c) => {
   return c.json({ token: sessionToken });
 });
 
+app.post('/api/integrations/calendar/authorize', auth, async (c) => {
+  const userId = c.get('userId');
+  const { provider, redirectUri } = (await c.req.json().catch(() => ({}))) as {
+    provider?: 'google' | 'microsoft';
+    redirectUri?: string;
+  };
+
+  if (!provider || !redirectUri) {
+    return c.json({ error: 'provider and redirectUri required' }, 400);
+  }
+
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const state = crypto.randomUUID();
+  const codeVerifier = crypto.randomUUID();
+
+  await c.env.SESSIONS.put(
+    `oauth:calendar:${state}`,
+    JSON.stringify({ userId, workspaceId, provider, codeVerifier, redirectUri }),
+    { expirationTtl: 15 * 60 },
+  );
+
+  const authorizeUrl = buildAuthorizationUrl(provider, {
+    state,
+    redirectUri,
+    codeVerifier,
+  });
+
+  return c.json({ authorizeUrl, state });
+});
+
 app.use('/api/*', auth);
+
+app.get('/oauth/calendar/callback', async (c) => {
+  const url = new URL(c.req.url);
+  const state = url.searchParams.get('state');
+  const code = url.searchParams.get('code');
+  const error = url.searchParams.get('error');
+
+  if (error) {
+    console.error('Calendar OAuth error', error);
+    return c.json({ error: 'authorization_failed', details: error }, 400);
+  }
+
+  if (!state || !code) {
+    return c.json({ error: 'invalid_request' }, 400);
+  }
+
+  const raw = await c.env.SESSIONS.get(`oauth:calendar:${state}`);
+  if (!raw) {
+    return c.json({ error: 'state_expired' }, 400);
+  }
+
+  await c.env.SESSIONS.delete(`oauth:calendar:${state}`);
+
+  const payload = JSON.parse(raw) as {
+    userId: string;
+    workspaceId: string;
+    provider: 'google' | 'microsoft';
+    codeVerifier: string;
+    redirectUri: string;
+  };
+
+  // Simulate token exchange; in production call provider token endpoint.
+  const fakeRefreshToken = `refresh_${crypto.randomUUID()}`;
+  const fakeAccessToken = `access_${crypto.randomUUID()}`;
+  const sourceId = crypto.randomUUID();
+
+  const encrypted = await encryptToken(c.env.JWT_SECRET, {
+    refreshToken: fakeRefreshToken,
+    accessToken: fakeAccessToken,
+  });
+
+  await c.env.DB.prepare(
+    `INSERT INTO calendar_sources (id, workspace_id, user_id, provider, account_email, encrypted_credentials, sync_cursor, last_synced_at, status)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'active')
+     ON CONFLICT(id) DO UPDATE SET encrypted_credentials=excluded.encrypted_credentials, status='active'`,
+  )
+    .bind(
+      sourceId,
+      payload.workspaceId,
+      payload.userId,
+      payload.provider,
+      `user@${payload.provider}.example`,
+      encrypted,
+    )
+    .run();
+
+  await c.env.CALENDAR_SYNC.send({
+    calendarSourceId: sourceId,
+    provider: payload.provider,
+    workspaceId: payload.workspaceId,
+    userId: payload.userId,
+    mode: 'full',
+  });
+
+  return Response.redirect(`${payload.redirectUri}?status=connected`, 302);
+});
 
 app.get('/api/me', async (c) => {
   const userId = c.get('userId');
@@ -554,6 +651,16 @@ export class TimerHub extends DurableObject {
 export default {
   fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
     app.fetch(request, env, ctx),
+  queue: async (batch: MessageBatch<CalendarSyncMessage>, env: Env) => {
+    for (const msg of batch.messages) {
+      try {
+        await syncCalendar(env, msg.body);
+      } catch (error) {
+        console.error('Calendar sync failed', error);
+        msg.retry();
+      }
+    }
+  },
 };
 
 async function ensureWorkspace(db: D1Database, userId: string): Promise<string> {
@@ -580,5 +687,88 @@ async function ensureWorkspace(db: D1Database, userId: string): Promise<string> 
 function toISO(timestampSeconds: number | null | undefined): string | null {
   if (!timestampSeconds) return null;
   return new Date(timestampSeconds * 1000).toISOString();
+}
+
+interface CalendarSyncMessage {
+  calendarSourceId: string;
+  provider: 'google' | 'microsoft';
+  workspaceId: string;
+  userId: string;
+  mode: 'full' | 'delta';
+  cursor?: string | null;
+}
+
+function buildAuthorizationUrl(
+  provider: 'google' | 'microsoft',
+  opts: { state: string; redirectUri: string; codeVerifier: string },
+) {
+  const base =
+    provider === 'google'
+      ? 'https://accounts.google.com/o/oauth2/v2/auth'
+      : 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize';
+  const params = new URLSearchParams({
+    client_id: 'placeholder-client-id',
+    response_type: 'code',
+    scope:
+      provider === 'google'
+        ? 'https://www.googleapis.com/auth/calendar.readonly'
+        : 'https://graph.microsoft.com/Calendars.Read',
+    redirect_uri: opts.redirectUri,
+    state: opts.state,
+    code_challenge: opts.codeVerifier,
+    code_challenge_method: 'plain',
+    access_type: 'offline',
+  });
+  return `${base}?${params.toString()}`;
+}
+
+function encryptToken(secret: string, payload: Record<string, unknown>) {
+  const text = JSON.stringify(payload);
+  const encoder = new TextEncoder();
+  const keyData = encoder.encode(secret.padEnd(32, '0')).slice(0, 32);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const algo = { name: 'AES-GCM', iv };
+  return crypto.subtle
+    .importKey('raw', keyData, 'AES-GCM', false, ['encrypt'])
+    .then((cryptoKey) => crypto.subtle.encrypt(algo, cryptoKey, encoder.encode(text)))
+    .then((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      const combined = new Uint8Array(iv.length + bytes.length);
+      combined.set(iv, 0);
+      combined.set(bytes, iv.length);
+      return btoa(String.fromCharCode(...combined));
+    });
+}
+
+async function syncCalendar(env: Env, message: CalendarSyncMessage) {
+  const source = await env.DB.prepare(
+    `SELECT id, workspace_id, user_id, provider, encrypted_credentials, sync_cursor
+     FROM calendar_sources WHERE id = ?`,
+  )
+    .bind(message.calendarSourceId)
+    .first<{
+      id: string;
+      workspace_id: string;
+      user_id: string;
+      provider: string;
+      encrypted_credentials: string;
+      sync_cursor: string | null;
+    }>();
+
+  if (!source) {
+    console.warn('Missing calendar source', message.calendarSourceId);
+    return;
+  }
+
+  // Placeholder: in production decrypt token and call provider APIs.
+  console.log(
+    `Syncing calendar (${message.mode}) for workspace ${source.workspace_id} using provider ${source.provider}`,
+  );
+
+  await env.DB.prepare(
+    `UPDATE calendar_sources SET sync_cursor = ?, last_synced_at = strftime('%s','now') WHERE id = ?`,
+  )
+    .bind(message.cursor ?? source.sync_cursor, source.id)
+    .run();
 }
 
