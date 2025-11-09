@@ -15,14 +15,15 @@ yarn.lock
 # Cloudflare Workers
 .wrangler/
 
-# Next.js prototype
-prototype/.next/
-prototype/out/
-prototype/node_modules/
-prototype/.turbo/
+# Turborepo / Next.js
+.turbo/
+apps/prototype/.next/
+apps/prototype/out/
+apps/**/node_modules/
 
 # Environment
 .env
 .env.*
+.env.example
 
 
