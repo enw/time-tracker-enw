@@ -36,6 +36,7 @@
 ## Monorepo Infrastructure
 - [x] Convert to Turborepo with pnpm workspaces
 - [x] Update `.gitignore`, root scripts, README
+- [x] Add Next.js web client (`apps/web`) wired to Worker APIs
 - [ ] Add CI pipeline (GitHub Actions) running lint/typecheck/tests
 - [ ] Document contribution guidelines / CODEOWNERS (optional)
 

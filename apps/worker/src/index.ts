@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
-import { jwt } from 'hono/jwt';
+import { sign, verify } from 'hono/jwt';
 import { DurableObject } from 'cloudflare:workers';
 
 interface Env {
@@ -28,7 +28,7 @@ const auth = createMiddleware<App>(async (c, next) => {
   }
 
   try {
-    const payload = await jwt.verify(token, c.env.JWT_SECRET);
+    const payload = await verify(token, c.env.JWT_SECRET);
     if (!payload || typeof payload !== 'object' || !('sub' in payload)) {
       return c.json({ error: 'Invalid token' }, 401);
     }
@@ -404,14 +404,14 @@ app.get('/api/time-entries', async (c) => {
   const workspaceId = await ensureWorkspace(c.env.DB, userId);
   const { from, to } = c.req.query();
 
-  const predicates = ['workspace_id = ?'];
+  const predicates = ['te.workspace_id = ?'];
   const params: unknown[] = [workspaceId];
   if (from) {
-    predicates.push('start_ts >= ?');
+    predicates.push('te.start_ts >= ?');
     params.push(Date.parse(from) / 1000);
   }
   if (to) {
-    predicates.push('start_ts <= ?');
+    predicates.push('te.start_ts <= ?');
     params.push(Date.parse(to) / 1000);
   }
 
@@ -584,9 +584,9 @@ app.get('/api/analytics/summary', async (c) => {
   const totals = await c.env.DB.prepare(
     `
       SELECT
-        SUM(COALESCE(end_ts, ? ) - start_ts) AS duration_seconds
-      FROM time_entries
-      WHERE workspace_id = ? AND start_ts >= ?
+        SUM(COALESCE(te.end_ts, ? ) - te.start_ts) AS duration_seconds
+      FROM time_entries te
+      WHERE te.workspace_id = ? AND te.start_ts >= ?
     `,
   )
     .bind(now, workspaceId, windowStart)
@@ -1098,7 +1098,7 @@ function fromBase64(base64: string): Uint8Array {
 }
 
 async function issueSession(env: Env, userId: string): Promise<string> {
-  const sessionToken = await jwt.sign(
+  const sessionToken = await sign(
     { sub: userId, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 },
     env.JWT_SECRET,
   );

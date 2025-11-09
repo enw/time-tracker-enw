@@ -34,7 +34,10 @@ Monorepo for the Early-style time tracking platform. Includes a Cloudflare Worke
        ```
    - **Prototype (`apps/prototype`)**
      - Uses static JSON fixtures located in `apps/prototype/data`.
-     - `pnpm --filter @time-tracker/prototype dev`
+     - `pnpm --filter @time-tracker/prototype dev` (runs on port 4000)
+  - **Web client (`apps/web`)**
+    - Create `apps/web/.env.local` with `WORKER_API_BASE_URL=http://127.0.0.1:8787` (or deployed Worker URL)
+    - `pnpm --filter @time-tracker/web dev` (default port 3000)
 
 4. **Deploy worker**
    ```bash
@@ -63,7 +66,8 @@ Durable Object `TimerHub` manages active timer state and writes entries into D1 
 ```
 apps/
   worker/        # Cloudflare Workers backend
-  prototype/     # Next.js investor demo
+  prototype/     # Static investor demo (mock data)
+  web/           # Production web client (auth + live API)
 docs/            # Product & architecture docs
 apps/worker/migrations/  # D1 schema migrations
 turbo.json       # Turborepo pipeline config

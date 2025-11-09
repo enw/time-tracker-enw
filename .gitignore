@@ -17,8 +17,8 @@ yarn.lock
 
 # Turborepo / Next.js
 .turbo/
-apps/prototype/.next/
-apps/prototype/out/
+apps/**/.next/
+apps/**/out/
 apps/**/node_modules/
 
 # Environment

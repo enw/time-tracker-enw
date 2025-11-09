@@ -1,0 +1,26 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  background-color: theme('colors.surfaceMuted');
+}
+
+body {
+  @apply bg-surfaceMuted text-neutral-700 font-sans;
+}
+
+a {
+  @apply text-primary font-medium;
+}
+
+.card {
+  @apply bg-surface shadow-card rounded-card p-6;
+}
+
+.section-heading {
+  @apply text-neutral-900 text-2xl font-semibold;
+}
+
+
