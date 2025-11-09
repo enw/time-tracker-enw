@@ -9,7 +9,7 @@
     "typecheck": "turbo run typecheck"
   },
   "devDependencies": {
-    "turbo": "^2.1.2"
+    "turbo": "^2.1.2",
+    "wrangler": "^4.46.0"
   }
 }
-

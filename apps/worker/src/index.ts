@@ -6,10 +6,12 @@ import { DurableObject } from 'cloudflare:workers';
 interface Env {
   DB: D1Database;
   SESSIONS: KVNamespace;
+  FEATURE_FLAGS: KVNamespace;
   JWT_SECRET: string;
   TIMER_HUB: DurableObjectNamespace<TimerHub>;
   CALENDAR_SYNC: Queue<CalendarSyncMessage>;
   ACTIVITY_QUEUE: Queue<ActivityIngestMessage>;
+  ANALYTICS?: AnalyticsEngineDataset;
 }
 
 type App = Hono<{ Bindings: Env; Variables: { userId: string } }>;
@@ -47,6 +49,56 @@ app.get('/health', (c) =>
   }),
 );
 
+app.post('/auth/register', async (c) => {
+  const { email, password, name } = (await c.req.json().catch(() => ({}))) as {
+    email?: string;
+    password?: string;
+    name?: string;
+  };
+
+  if (!email || !password) {
+    return c.json({ error: 'Missing email or password' }, 400);
+  }
+
+  const existing = await c.env.DB.prepare(
+    `SELECT id FROM users WHERE email = ?`,
+  )
+    .bind(email.toLowerCase())
+    .first();
+
+  if (existing) {
+    return c.json({ error: 'Email already registered' }, 409);
+  }
+
+  const userId = crypto.randomUUID();
+  const workspaceId = crypto.randomUUID();
+  const { hash, salt } = await hashPassword(password);
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO users (id, email, password_hash, password_salt, name, created_at)
+       VALUES (?, ?, ?, ?, ?, strftime('%s','now'))`,
+    ).bind(userId, email.toLowerCase(), hash, salt, name ?? null),
+    c.env.DB.prepare(
+      `INSERT INTO workspaces (id, owner_id, name, tz, created_at)
+       VALUES (?, ?, ?, 'UTC', strftime('%s','now'))`,
+    ).bind(workspaceId, userId, name ? `${name}'s workspace` : 'My workspace'),
+  ]);
+
+  const token = await issueSession(c.env, userId);
+
+  recordAnalytics(c.env, 'user_registered', {
+    userId,
+    workspaceId,
+    blobs: [email.toLowerCase()],
+  });
+
+  return c.json({
+    token,
+    user: { id: userId, email: email.toLowerCase(), name: name ?? null },
+  });
+});
+
 app.post('/auth/login', async (c) => {
   const { email, password } = (await c.req.json()) as {
     email?: string;
@@ -58,28 +110,40 @@ app.post('/auth/login', async (c) => {
   }
 
   const user = await c.env.DB.prepare(
-    `SELECT id, password_hash FROM users WHERE email = ?`,
+    `SELECT id, password_hash, password_salt FROM users WHERE email = ?`,
   )
     .bind(email.toLowerCase())
-    .first<{ id: string; password_hash: string }>();
+    .first<{ id: string; password_hash: string; password_salt: string }>();
 
   if (!user) {
     return c.json({ error: 'Invalid credentials' }, 401);
   }
 
-  // NOTE: Replace with secure password verification (Argon2id) when implementing.
-  if (user.password_hash !== password) {
+  const derived = await hashPassword(password, user.password_salt);
+  if (derived.hash !== user.password_hash) {
     return c.json({ error: 'Invalid credentials' }, 401);
   }
 
-  const sessionToken = await jwt.sign(
-    { sub: user.id, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 },
-    c.env.JWT_SECRET,
-  );
+  const sessionToken = await issueSession(c.env, user.id);
 
-  await c.env.SESSIONS.put(sessionToken, user.id, { expirationTtl: 60 * 60 * 24 });
+  recordAnalytics(c.env, 'user_logged_in', {
+    userId: user.id,
+    blobs: [email.toLowerCase()],
+  });
 
   return c.json({ token: sessionToken });
+});
+
+app.post('/auth/logout', auth, async (c) => {
+  const token =
+    c.req.header('Authorization')?.replace('Bearer ', '') ??
+    (await c.req.cookie('session'));
+
+  if (token) {
+    await c.env.SESSIONS.delete(token);
+  }
+
+  return c.json({ status: 'ok' });
 });
 
 app.post('/api/devices', auth, async (c) => {
@@ -430,6 +494,17 @@ app.post('/api/time-entries', async (c) => {
     ),
   ]);
 
+  const durationSeconds = body.end
+    ? Math.max(0, Math.floor(Date.parse(body.end) / 1000) - Math.floor(Date.parse(body.start) / 1000))
+    : 0;
+
+  recordAnalytics(c.env, 'time_entry_created', {
+    workspaceId,
+    userId,
+    doubles: [durationSeconds],
+    blobs: [body.projectId ?? 'unassigned'],
+  });
+
   return c.json({ id }, 201);
 });
 
@@ -588,6 +663,14 @@ export class TimerHub extends DurableObject {
       startedAt,
     });
 
+    if (body.userId && body.workspaceId) {
+      recordAnalytics(this.env, 'timer_started', {
+        userId: body.userId,
+        workspaceId: body.workspaceId,
+        blobs: [body.projectId ?? 'unassigned'],
+      });
+    }
+
     return Response.json({
       status: 'running',
       startedAt,
@@ -657,6 +740,13 @@ export class TimerHub extends DurableObject {
       );
     }
 
+    recordAnalytics(this.env, 'timer_stopped', {
+      userId: timer.userId,
+      workspaceId: timer.workspaceId,
+      doubles: [Math.floor(Date.now() / 1000) - Math.floor(timer.startedAt / 1000)],
+      blobs: [timer.projectId ?? 'unassigned'],
+    });
+
     return Response.json({
       status: 'stopped',
       startedAt: timer.startedAt,
@@ -715,6 +805,10 @@ app.post('/api/activity', async (c) => {
     return c.json({ error: 'no_events_provided' }, 400);
   }
 
+  if (!(await isFeatureEnabled(c.env, 'auto-context', deviceRecord.userId))) {
+    return c.json({ error: 'feature_disabled' }, 403);
+  }
+
   const sanitized = body.events
     .map((event) => sanitizeActivity(event))
     .filter((event): event is ActivityPayload => event !== null);
@@ -734,6 +828,12 @@ app.post('/api/activity', async (c) => {
       } satisfies ActivityIngestMessage,
     })),
   );
+
+  recordAnalytics(c.env, 'activity_ingested', {
+    workspaceId: deviceRecord.workspaceId,
+    userId: deviceRecord.userId,
+    doubles: [sanitized.length],
+  });
 
   return c.json({ accepted: sanitized.length });
 });
@@ -952,5 +1052,119 @@ async function hashKey(key: string): Promise<string> {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+async function hashPassword(
+  password: string,
+  saltBase64?: string,
+): Promise<{ hash: string; salt: string }> {
+  const encoder = new TextEncoder();
+  const salt = saltBase64 ? fromBase64(saltBase64) : crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, [
+    'deriveBits',
+  ]);
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: 150_000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  const hashBytes = new Uint8Array(derivedBits);
+  return {
+    hash: toBase64(hashBytes),
+    salt: saltBase64 ?? toBase64(salt),
+  };
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) {
+    binary += String.fromCharCode(b);
+  }
+  return btoa(binary);
+}
+
+function fromBase64(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function issueSession(env: Env, userId: string): Promise<string> {
+  const sessionToken = await jwt.sign(
+    { sub: userId, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 },
+    env.JWT_SECRET,
+  );
+
+  await env.SESSIONS.put(sessionToken, userId, { expirationTtl: 60 * 60 * 24 });
+  return sessionToken;
+}
+
+function recordAnalytics(
+  env: Env,
+  event: string,
+  opts: {
+    workspaceId?: string | null;
+    userId?: string | null;
+    doubles?: number[];
+    blobs?: string[];
+  } = {},
+): void {
+  if (!env.ANALYTICS) {
+    return;
+  }
+  try {
+    env.ANALYTICS.writeDataPoint({
+      indexes: [
+        opts.workspaceId ?? 'unknown-workspace',
+        opts.userId ?? 'unknown-user',
+      ],
+      blobs: [event, ...(opts.blobs ?? [])],
+      doubles: opts.doubles ?? [],
+    });
+  } catch (error) {
+    console.warn('Failed to write analytics datapoint', error);
+  }
+}
+
+interface FeatureFlagRecord {
+  enabled: boolean;
+  rollout?: number;
+}
+
+async function isFeatureEnabled(env: Env, feature: string, userId: string): Promise<boolean> {
+  try {
+    const record = (await env.FEATURE_FLAGS.get(`feature:${feature}`, 'json')) as
+      | FeatureFlagRecord
+      | null;
+    if (!record) {
+      return true;
+    }
+    if (record.rollout == null) {
+      return record.enabled;
+    }
+    const pct = await hashToPercentage(`${feature}:${userId}`);
+    return pct <= record.rollout;
+  } catch (error) {
+    console.warn('Feature flag lookup failed', feature, error);
+    return true;
+  }
+}
+
+async function hashToPercentage(input: string): Promise<number> {
+  const encoder = new TextEncoder();
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(input));
+  const bytes = new Uint8Array(digest);
+  const value =
+    (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  const unsigned = value >>> 0;
+  return (unsigned / 0xffffffff) * 100;
 }
 

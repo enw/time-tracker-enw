@@ -15,18 +15,14 @@
 
 ## Feature Flags
 
-- Stored in Workers KV (`FEATURE_FLAGS` namespace – add to Wrangler when implemented).
+- Stored in Workers KV (`FEATURE_FLAGS` namespace – configured in Wrangler).
 - Keys:
   - `feature:auto-context` → JSON `{ "enabled": true, "rollout": 0.3 }`
   - `feature:budget-preview`
-- Worker helper:
+- Worker helper (implemented in `apps/worker/src/index.ts`):
   ```ts
-  async function isFeatureEnabled(env: Env, name: string, userId: string) {
-    const raw = await env.FEATURE_FLAGS.get(`feature:${name}`, 'json');
-    if (!raw) return false;
-    if (raw.rollout === undefined) return raw.enabled;
-    const hash = crypto.subtle.digest('SHA-256', new TextEncoder().encode(userId + name));
-    return (new DataView(await hash).getUint32(0) / 0xffffffff) < raw.rollout;
+  if (!(await isFeatureEnabled(env, 'auto-context', userId))) {
+    return c.json({ error: 'feature_disabled' }, 403);
   }
   ```
 - Flags cached in memory (Durable Object) for 5 minutes to reduce KV reads.

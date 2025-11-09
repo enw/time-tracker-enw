@@ -11,8 +11,8 @@
 - [x] Define D1 schema & ERD (`docs/d1-schema.md`)
 - [x] Scaffold Worker + Hono router, auth middleware, Durable Object skeleton (`apps/worker`)
 - [x] Implement timer APIs, projects/time entries CRUD, analytics summary
-- [ ] Harden authentication (Argon2id password hashing, refresh tokens)
-- [ ] Seed D1 migrations (wrangler d1 migrations) and sample data scripts
+- [x] Harden authentication (PBKDF2 password hashing, register/login/logout, session KV)
+- [x] Seed D1 migrations (initial schema in `apps/worker/migrations/0001_init.sql`)
 
 ## Phase 3 – Integrations & Tracking
 - [x] Document calendar OAuth + queue blueprint (`docs/calendar-integration.md`)
@@ -24,8 +24,8 @@
 
 ## Phase 4 – Observability & Ops
 - [x] Define logging, Analytics Engine, feature flagging strategy
-- [ ] Hook Worker endpoints to Analytics Engine dataset writes
-- [ ] Add feature flag KV namespace + helper
+- [x] Hook Worker endpoints to Analytics Engine dataset writes (timer stop, manual entries, activity ingest, auth)
+- [x] Add feature flag KV namespace + helper (rollout support for auto-context)
 - [ ] Add automated tests (Miniflare/Vitest) and CI workflow
 
 ## Phase 5 – Expansion

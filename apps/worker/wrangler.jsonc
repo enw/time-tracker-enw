@@ -1,62 +1,80 @@
 {
-  "name": "time-tracker-worker",
-  "main": "src/index.ts",
-  "compatibility_date": "2025-03-07",
-  "compatibility_flags": ["nodejs_compat"],
-  "durable_objects": {
-    "bindings": [
-      {
-        "name": "TIMER_HUB",
-        "class_name": "TimerHub"
-      }
-    ]
-  },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_classes": ["TimerHub"]
-    }
-  ],
-  "queues": {
-    "producers": [
-      {
-        "queue": "calendar-sync",
-        "binding": "CALENDAR_SYNC"
-      },
-      {
-        "queue": "activity-events",
-        "binding": "ACTIVITY_QUEUE"
-      }
-    ],
-    "consumers": [
-      {
-        "queue": "calendar-sync"
-      },
-      {
-        "queue": "activity-events"
-      }
-    ]
-  },
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "time-tracker-db",
-      "database_id": "your-d1-db-id"
-    }
-  ],
-  "kv_namespaces": [
-    {
-      "binding": "SESSIONS",
-      "id": "your-kv-id"
-    }
-  ],
-  "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1
-  },
-  "vars": {
-    "JWT_SECRET": ""
-  }
+	"name": "time-tracker-worker",
+	"main": "src/index.ts",
+	"compatibility_date": "2025-03-07",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "TIMER_HUB",
+				"class_name": "TimerHub"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_classes": [
+				"TimerHub"
+			]
+		}
+	],
+	"queues": {
+		"producers": [
+			{
+				"queue": "calendar-sync",
+				"binding": "CALENDAR_SYNC"
+			},
+			{
+				"queue": "activity-events",
+				"binding": "ACTIVITY_QUEUE"
+			}
+		],
+		"consumers": [
+			{
+				"queue": "calendar-sync"
+			},
+			{
+				"queue": "activity-events"
+			}
+		]
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "time-tracker-db",
+			"database_id": "your-d1-db-id",
+			"migrations_dir": "./migrations"
+		},
+		{
+			"binding": "time_tracker_db",
+			"database_name": "time-tracker-db",
+			"database_id": "a81d9e6c-d283-4b88-968b-963f94470877"
+		}
+	],
+	"kv_namespaces": [
+		{
+			"binding": "SESSIONS",
+			"id": "your-kv-id"
+		},
+		{
+			"binding": "FEATURE_FLAGS",
+			"id": "your-feature-flag-kv-id"
+		}
+	],
+	"analytics_engine_datasets": [
+		{
+			"binding": "ANALYTICS",
+			"dataset": "time_tracker_events"
+		}
+	],
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1
+	},
+	"vars": {
+		"JWT_SECRET": ""
+	}
 }
-
-
