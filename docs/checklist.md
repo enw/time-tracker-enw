@@ -18,9 +18,9 @@
 - [x] Document calendar OAuth + queue blueprint (`docs/calendar-integration.md`)
 - [x] Document Quicktrack desktop contract (`docs/quicktrack-desktop.md`)
 - [x] Draft queue consumer plan & observability (`docs/observability-testing.md`)
-- [ ] Implement calendar authorize & callback routes in Worker
-- [ ] Implement calendar sync queue consumer & event persistence
-- [ ] Implement activity ingestion endpoint + queue processor
+- [x] Implement calendar authorize & callback routes in Worker (stubbed token exchange, enqueue sync job)
+- [x] Implement calendar sync queue handler logging & cursor updates (stubbed persistence)
+- [x] Implement device registration + activity ingestion endpoint + queue processor (pending persistence refinement)
 
 ## Phase 4 – Observability & Ops
 - [x] Define logging, Analytics Engine, feature flagging strategy

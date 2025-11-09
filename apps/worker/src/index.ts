@@ -9,6 +9,7 @@ interface Env {
   JWT_SECRET: string;
   TIMER_HUB: DurableObjectNamespace<TimerHub>;
   CALENDAR_SYNC: Queue<CalendarSyncMessage>;
+  ACTIVITY_QUEUE: Queue<ActivityIngestMessage>;
 }
 
 type App = Hono<{ Bindings: Env; Variables: { userId: string } }>;
@@ -79,6 +80,33 @@ app.post('/auth/login', async (c) => {
   await c.env.SESSIONS.put(sessionToken, user.id, { expirationTtl: 60 * 60 * 24 });
 
   return c.json({ token: sessionToken });
+});
+
+app.post('/api/devices', auth, async (c) => {
+  const userId = c.get('userId');
+  const workspaceId = await ensureWorkspace(c.env.DB, userId);
+  const { deviceName = 'Device', platform = 'unknown' } = (await c.req.json().catch(() => ({}))) as {
+    deviceName?: string;
+    platform?: string;
+  };
+
+  const deviceId = crypto.randomUUID();
+  const deviceKey = crypto.randomUUID().replace(/-/g, '');
+  const expiresAt = Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30;
+
+  const keyHash = await hashKey(deviceKey);
+
+  await c.env.SESSIONS.put(
+    `device:${deviceId}`,
+    JSON.stringify({ userId, workspaceId, keyHash, deviceName, platform }),
+    { expiration: expiresAt },
+  );
+
+  return c.json({
+    deviceId,
+    deviceKey,
+    expiresAt: new Date(expiresAt * 1000).toISOString(),
+  });
 });
 
 app.post('/api/integrations/calendar/authorize', auth, async (c) => {
@@ -648,18 +676,99 @@ export class TimerHub extends DurableObject {
   }
 }
 
+app.post('/api/activity', async (c) => {
+  const deviceId = c.req.header('X-Device-Id');
+  const deviceKey = c.req.header('X-Device-Key');
+
+  if (!deviceId || !deviceKey) {
+    return c.json({ error: 'missing_device_credentials' }, 401);
+  }
+
+  const deviceRecord = await c.env.SESSIONS.get(`device:${deviceId}`, 'json') as
+    | {
+        userId: string;
+        workspaceId: string;
+        keyHash: string;
+      }
+    | undefined;
+
+  if (!deviceRecord) {
+    return c.json({ error: 'unknown_device' }, 401);
+  }
+
+  const providedHash = await hashKey(deviceKey);
+  if (providedHash !== deviceRecord.keyHash) {
+    return c.json({ error: 'invalid_device_key' }, 401);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    events?: Array<{
+      sourceApp?: string;
+      windowTitle?: string;
+      startedAt?: string;
+      endedAt?: string;
+      confidence?: number;
+    }>;
+  };
+
+  if (!body.events || !Array.isArray(body.events) || body.events.length === 0) {
+    return c.json({ error: 'no_events_provided' }, 400);
+  }
+
+  const sanitized = body.events
+    .map((event) => sanitizeActivity(event))
+    .filter((event): event is ActivityPayload => event !== null);
+
+  if (sanitized.length === 0) {
+    return c.json({ error: 'invalid_events' }, 400);
+  }
+
+  await c.env.ACTIVITY_QUEUE.sendBatch(
+    sanitized.map((event) => ({
+      body: {
+        kind: 'activity',
+        userId: deviceRecord.userId,
+        workspaceId: deviceRecord.workspaceId,
+        deviceId,
+        event,
+      } satisfies ActivityIngestMessage,
+    })),
+  );
+
+  return c.json({ accepted: sanitized.length });
+});
+
 export default {
   fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
     app.fetch(request, env, ctx),
-  queue: async (batch: MessageBatch<CalendarSyncMessage>, env: Env) => {
-    for (const msg of batch.messages) {
-      try {
-        await syncCalendar(env, msg.body);
-      } catch (error) {
-        console.error('Calendar sync failed', error);
-        msg.retry();
+  queue: async (batch: MessageBatch, env: Env) => {
+    if (batch.queue === 'calendar-sync') {
+      for (const msg of batch.messages) {
+        const body = msg.body as CalendarSyncMessage;
+        try {
+          await syncCalendar(env, body);
+        } catch (error) {
+          console.error('Calendar sync failed', error);
+          msg.retry();
+        }
       }
+      return;
     }
+
+    if (batch.queue === 'activity-events') {
+      for (const msg of batch.messages) {
+        const body = msg.body as ActivityIngestMessage;
+        try {
+          await persistActivity(env, body);
+        } catch (error) {
+          console.error('Activity ingest failed', error);
+          msg.retry();
+        }
+      }
+      return;
+    }
+
+    console.warn('Unhandled queue batch for queue', batch.queue);
   },
 };
 
@@ -696,6 +805,22 @@ interface CalendarSyncMessage {
   userId: string;
   mode: 'full' | 'delta';
   cursor?: string | null;
+}
+
+interface ActivityPayload {
+  sourceApp: string;
+  windowTitle: string | null;
+  startedAt: string;
+  endedAt: string;
+  confidence: number;
+}
+
+interface ActivityIngestMessage {
+  kind: 'activity';
+  workspaceId: string;
+  userId: string;
+  deviceId: string;
+  event: ActivityPayload;
 }
 
 function buildAuthorizationUrl(
@@ -770,5 +895,62 @@ async function syncCalendar(env: Env, message: CalendarSyncMessage) {
   )
     .bind(message.cursor ?? source.sync_cursor, source.id)
     .run();
+}
+
+async function persistActivity(env: Env, message: ActivityIngestMessage) {
+  const { event } = message;
+  const startedTs = Date.parse(event.startedAt);
+  const endedTs = Date.parse(event.endedAt);
+
+  if (Number.isNaN(startedTs) || Number.isNaN(endedTs)) {
+    console.warn('Invalid timestamps in activity event', message);
+    return;
+  }
+
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO auto_context_events
+     (id, workspace_id, user_id, source_app, window_title, started_at, ended_at, confidence, suggested_project_id, status, time_entry_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL)`,
+  )
+    .bind(
+      id,
+      message.workspaceId,
+      message.userId,
+      event.sourceApp,
+      event.windowTitle,
+      Math.floor(startedTs / 1000),
+      Math.floor(endedTs / 1000),
+      event.confidence,
+    )
+    .run();
+
+  console.log('Stored activity event', id);
+}
+
+function sanitizeActivity(event: Record<string, unknown>): ActivityPayload | null {
+  const sourceApp = typeof event.sourceApp === 'string' ? event.sourceApp.slice(0, 120) : null;
+  const windowTitle =
+    typeof event.windowTitle === 'string' ? event.windowTitle.slice(0, 240) : null;
+  const startedAt = typeof event.startedAt === 'string' ? event.startedAt : null;
+  const endedAt = typeof event.endedAt === 'string' ? event.endedAt : null;
+  const confidence =
+    typeof event.confidence === 'number' && event.confidence >= 0 && event.confidence <= 1
+      ? Number(event.confidence.toFixed(2))
+      : 0.5;
+
+  if (!sourceApp || !startedAt || !endedAt) {
+    return null;
+  }
+
+  return { sourceApp, windowTitle, startedAt, endedAt, confidence };
+}
+
+async function hashKey(key: string): Promise<string> {
+  const data = new TextEncoder().encode(key);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 

@@ -17,6 +17,26 @@
       "new_classes": ["TimerHub"]
     }
   ],
+  "queues": {
+    "producers": [
+      {
+        "queue": "calendar-sync",
+        "binding": "CALENDAR_SYNC"
+      },
+      {
+        "queue": "activity-events",
+        "binding": "ACTIVITY_QUEUE"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "calendar-sync"
+      },
+      {
+        "queue": "activity-events"
+      }
+    ]
+  },
   "d1_databases": [
     {
       "binding": "DB",
