@@ -1,7 +1,8 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "ui": "tui",
   "globalDependencies": [],
-  "pipeline": {
+  "tasks": {
     "dev": {
       "cache": false,
       "persistent": true

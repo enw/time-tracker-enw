@@ -1,5 +1,5 @@
 {
-  "name": "early-worker",
+  "name": "time-tracker-worker",
   "main": "src/index.ts",
   "compatibility_date": "2025-03-07",
   "compatibility_flags": ["nodejs_compat"],
@@ -11,6 +11,12 @@
       }
     ]
   },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_classes": ["TimerHub"]
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
